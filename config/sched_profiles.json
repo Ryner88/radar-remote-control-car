@@ -1,0 +1,4 @@
+{
+  "default": {"policy": 0, "priority": 0},
+  "realtime": {"policy": 1, "priority": 10}
+}
