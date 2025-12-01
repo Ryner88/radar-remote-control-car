@@ -325,18 +325,9 @@ void handleLineFollow() {
 }
 
 void handleSearch() {
-  unsigned long now = millis();
-  unsigned long phaseElapsed = now - lastSearchPhase;
-
-  if (phaseElapsed < SEARCH_INTERVAL_MS) {
-    // Drive forward
-    setMotorSpeeds(BASE_SPEED, BASE_SPEED);
-  } else if (phaseElapsed < SEARCH_INTERVAL_MS + SEARCH_TURN_MS) {
-    // Pivot right
-    setMotorSpeeds(BASE_SPEED, -BASE_SPEED);
-  } else {
-    // Reset phase
-    lastSearchPhase = now;
-  }
+  // Default behavior: drive straight ahead to maintain forward motion when no line
+  // is detected. We avoid timed pivots here to prevent wandering or spinning
+  // after losing the line.
+  setMotorSpeeds(BASE_SPEED, BASE_SPEED);
 }
 
