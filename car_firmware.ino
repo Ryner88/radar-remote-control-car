@@ -6,6 +6,7 @@
 // * Sensors: HC-SR04 on SG90 servo for obstacle map; 5-channel IR line array
 // * Behavior: Emergency stop > Obstacle avoidance > Line follow > Search
 //   (priority-ordered, all time-sliced without delay())
+// * This is the canonical sketch; duplicate copies have been removed to avoid drift.
 //
 // Tuning tips:
 // * BASE_SPEED / MIN_EFFECTIVE_PWM set how hard the car drives; raise if wheels stall.
