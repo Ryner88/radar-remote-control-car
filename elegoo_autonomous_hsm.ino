@@ -1,4 +1,5 @@
 #include <Servo.h>
+#include "hardware/motor.h"  // keep shared motor helpers available when building inside this repo
 
 // Pin configuration
 const int ENA_PIN = 5;   // Left PWM
