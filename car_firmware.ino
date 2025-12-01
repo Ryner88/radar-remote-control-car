@@ -1,452 +1,324 @@
-#include <Arduino.h>
-#include "hardware/motor.h"
-#include "hardware/servo_scan.h"
-#include "hardware/ultrasonic.h"
+#include <Servo.h>
 
-// Explicit forward declarations ensure Arduino's prototype generation and any
-// external include paths still resolve the helper functions even when the
-// sketch folder is relocated or copied without the full project tree.
-extern void servo_set_angle(int angle);
-extern int servo_get_angle();
+// Pin definitions
+// Motor driver (L298N)
+const uint8_t ENA_PIN = 5;   // Left PWM
+const uint8_t ENB_PIN = 6;   // Right PWM
+const uint8_t IN1_PIN = 7;   // Left direction 1
+const uint8_t IN2_PIN = 8;   // Left direction 2
+const uint8_t IN3_PIN = 9;   // Right direction 1
+const uint8_t IN4_PIN = 11;  // Right direction 2
 
-// Packet format: <t,mode,angle,distance,cmd>
-// This sketch coordinates radar scanning with assisted braking and a simple
-// autonomous avoidance mode. It assumes the motor/servo/ultrasonic helpers
-// provided in the hardware directory.
+// Ultrasonic sensor
+const uint8_t TRIG_PIN = 12;
+const uint8_t ECHO_PIN = 13;
 
-enum DriveMode {
-  MODE_MANUAL = 0,
-  MODE_ASSISTED = 1,
-  MODE_AUTONOMOUS = 2
+// Servo for ultrasonic sweep
+const uint8_t SERVO_PIN = 10;
+
+// Line tracking module (5 channels)
+const uint8_t LINE_PINS[5] = {A0, A1, A2, A3, A4}; // Left to right
+const int LINE_WEIGHTS[5] = {-2, -1, 0, 1, 2};
+
+// Behavior tuning constants
+const int BASE_SPEED = 170;          // Base PWM for forward motion (higher to overcome stall)
+const int MIN_EFFECTIVE_PWM = 90;    // Floor to ensure motors overcome static friction
+const float KP = 35.0;               // Proportional gain for line following
+const unsigned int STOP_DISTANCE_CM = 10;
+const unsigned int AVOIDANCE_DISTANCE_CM = 20;
+const unsigned long STOP_BEFORE_TURN_MS = 200;
+const unsigned long AVOID_TURN_MS = 600;       // duration for avoidance turn
+const unsigned long SERVO_UPDATE_MS = 60;      // time between servo steps
+const int SERVO_LEFT = 135;                    // left-most sweep angle
+const int SERVO_CENTER = 90;                   // center angle
+const int SERVO_RIGHT = 45;                    // right-most sweep angle
+const unsigned long SEARCH_INTERVAL_MS = 3000; // time before search turn
+const unsigned long SEARCH_TURN_MS = 500;      // duration of search turn
+
+// State machine definitions
+enum MainState {
+  STATE_EMERGENCY_STOP,
+  STATE_AVOIDANCE,
+  STATE_LINE_FOLLOW,
+  STATE_SEARCH
 };
 
-enum BrakeState {
-  BRAKE_CLEAR = 0,
-  BRAKE_SLOW = 1,
-  BRAKE_STOP = 2
+enum AvoidSubstate {
+  AVOID_WAIT,
+  AVOID_TURN
 };
 
-static DriveMode currentMode = MODE_ASSISTED;
-static BrakeState brakeState = BRAKE_CLEAR;
-
-const int SERVO_MIN_ANGLE = 15;
-const int SERVO_MAX_ANGLE = 165;
-const int DEFAULT_STEP_SIZE = 7;  // constrained to 5–10
-const unsigned long SWEEP_INTERVAL_MS = 60;  // non-blocking interval between steps
-
-// Basic two-mic sound localization (e.g., elevator ding, door chime, stairwell
-// echoes). The analog pins can be adjusted to match the microphone breakout
-// wiring. A coarse difference detector with hysteresis determines whether sound
-// energy is stronger on the left or right and biases navigation accordingly.
-const int SOUND_LEFT_PIN = A0;
-const int SOUND_RIGHT_PIN = A1;
-const int SOUND_DIFF_TRIGGER = 120;
-const int SOUND_DIFF_HYSTERESIS = 60;
-const unsigned long SOUND_SAMPLE_INTERVAL_MS = 40;
-const int SOUND_MIN_LEVEL = 80;
-const int SOUND_CONSISTENT_SAMPLES = 3;
-
-const int WARN_DISTANCE_CM = 40;
-const int STOP_DISTANCE_CM = 20;
-const int RESUME_FROM_STOP_CM = 30;  // hysteresis release for STOP
-const int CLEAR_FOR_NORMAL_CM = 55;  // hysteresis release for SLOW
-
-static int sweepDirection = 1;
-static int stepSize = DEFAULT_STEP_SIZE;
-static unsigned long lastSweepMs = 0;
-static unsigned long lastPacketMs = 0;
-static int lastAngle = 90;
-static int lastDistance = -1;
-static int frontDistance = -1;
-static int soundDirection = 0;  // -1 left, 0 none, 1 right
-static int soundLeftLevel = 0;
-static int soundRightLevel = 0;
-static unsigned long lastSoundSampleMs = 0;
-static int soundStreak = 0;
-static bool soundNudgeActive = false;
-static unsigned long soundNudgeEndMs = 0;
-static int leftClearDistance = 0;
-static int rightClearDistance = 0;
-static bool preferLeft = true;
-static bool avoidingObstacle = false;
-static bool avoidanceTurnLeft = true;
-static int bestOpenAngle = 90;
-static int bestOpenDistance = 0;
-static unsigned long lastBestResetMs = 0;
-static unsigned long avoidanceStartMs = 0;
-static unsigned long lastSoundGuideMs = 0;
-
-// Micro-architectural twist: a tiny 2-bit saturating predictor that acts like a
-// branch predictor for choosing which way to steer when an obstacle appears.
-// A "taken" prediction maps to turning left, while "not taken" maps to
-// turning right. Successful turns train the predictor toward the winning side.
-struct TwoBitPredictor {
-  uint8_t counter = 2;  // weakly taken by default
-
-  bool predictLeft() const { return counter >= 2; }
-
-  void recordOutcome(bool turnedLeftWasBetter) {
-    if (turnedLeftWasBetter && counter < 3) {
-      counter++;
-    } else if (!turnedLeftWasBetter && counter > 0) {
-      counter--;
-    }
-  }
+enum SearchSubstate {
+  SEARCH_FORWARD,
+  SEARCH_TURNING
 };
 
-static TwoBitPredictor turnPredictor;
+MainState currentState = STATE_SEARCH;
+AvoidSubstate avoidanceSubstate = AVOID_WAIT;
+SearchSubstate searchSubstate = SEARCH_FORWARD;
 
-// Second architecture twist: a 2-bit gshare-style predictor that fuses a
-// 2-bit history of recent sound directions with the current sound cue to pick
-// a turn bias. This mimics a history-indexed branch predictor and helps the car
-// “learn” which direction (toward/away from sound) typically leads to clearer
-// paths near elevators or doorways.
-struct GShareSoundPredictor {
-  uint8_t history = 0;
-  uint8_t table[4] = {2, 2, 2, 2};  // weakly taken/not-taken entries
+// Timing helpers
+unsigned long avoidanceTimestamp = 0;
+unsigned long searchTimestamp = 0;
+unsigned long servoTimestamp = 0;
 
-  bool predictLeft(bool soundLeft) const {
-    uint8_t idx = (history ^ (soundLeft ? 1 : 0)) & 0x3;
-    return table[idx] >= 2;
-  }
+// Servo sweep variables
+Servo scanServo;
+int servoAngle = SERVO_CENTER;
+int servoDirection = 1; // 1 = moving toward left, -1 = moving toward right
 
-  void recordOutcome(bool soundLeft, bool wentLeft, bool success) {
-    uint8_t idx = (history ^ (soundLeft ? 1 : 0)) & 0x3;
-    if (success) {
-      if (wentLeft && table[idx] < 3) table[idx]++;
-      if (!wentLeft && table[idx] > 0) table[idx]--;
-    } else {
-      if (wentLeft && table[idx] > 0) table[idx]--;
-      if (!wentLeft && table[idx] < 3) table[idx]++;
-    }
-    history = ((history << 1) | (soundLeft ? 1 : 0)) & 0x3;
-  }
-};
+// Sensor readings
+float distanceLeft = 100;
+float distanceCenter = 100;
+float distanceRight = 100;
+bool lastLineDetected = false;
+int lastLineError = 0;
 
-static GShareSoundPredictor soundPredictor;
-
-enum AutoPhase {
-  AUTO_CRUISE = 0,
-  AUTO_AVOID_TURN = 1,
-  AUTO_CLEAR_CHECK = 2,
-};
-
-static AutoPhase autoPhase = AUTO_CRUISE;
-
-int detectSoundDirection(unsigned long now) {
-  if (now - lastSoundSampleMs < SOUND_SAMPLE_INTERVAL_MS) {
-    return soundDirection;
-  }
-  lastSoundSampleMs = now;
-
-  int leftRaw = analogRead(SOUND_LEFT_PIN);
-  int rightRaw = analogRead(SOUND_RIGHT_PIN);
-
-  // Simple exponential smoothing to dampen spikes.
-  soundLeftLevel = (soundLeftLevel * 3 + leftRaw) / 4;
-  soundRightLevel = (soundRightLevel * 3 + rightRaw) / 4;
-
-  int diff = soundLeftLevel - soundRightLevel;
-  int magnitude = abs(diff);
-
-  // Require both a meaningful energy level and a consistent streak to avoid
-  // false cues that would cause continuous turning at startup.
-  if (magnitude > SOUND_DIFF_TRIGGER && (soundLeftLevel > SOUND_MIN_LEVEL || soundRightLevel > SOUND_MIN_LEVEL)) {
-    soundStreak = min(soundStreak + 1, SOUND_CONSISTENT_SAMPLES + 1);
-    if (soundStreak >= SOUND_CONSISTENT_SAMPLES) {
-      soundDirection = diff > 0 ? -1 : 1;  // negative diff means right is louder
-    }
-  } else if (magnitude < SOUND_DIFF_TRIGGER - SOUND_DIFF_HYSTERESIS) {
-    soundStreak = max(soundStreak - 1, 0);
-    if (soundStreak == 0) {
-      soundDirection = 0;
-    }
-  }
-
-  return soundDirection;
-}
-
-void updateClearPreference(int angle, int distance) {
-  if (distance < 0) {
-    return;
-  }
-
-  if (angle <= SERVO_MIN_ANGLE + 5) {
-    leftClearDistance = distance;
-  } else if (angle >= SERVO_MAX_ANGLE - 5) {
-    rightClearDistance = distance;
-  }
-
-  if (leftClearDistance > rightClearDistance + 3) {
-    preferLeft = true;
-    turnPredictor.recordOutcome(true);
-  } else if (rightClearDistance > leftClearDistance + 3) {
-    preferLeft = false;
-    turnPredictor.recordOutcome(false);
-  }
-}
-
-void updateBestOpenPath(unsigned long now, int angle, int distance) {
-  if (distance < WARN_DISTANCE_CM) {
-    return;
-  }
-
-  if (now - lastBestResetMs > 1000) {
-    bestOpenDistance = 0;
-    lastBestResetMs = now;
-  }
-
-  if (distance > bestOpenDistance) {
-    bestOpenDistance = distance;
-    bestOpenAngle = angle;
-  }
-}
-
-String modeToText(DriveMode mode) {
-  switch (mode) {
-    case MODE_MANUAL:
-      return "MANUAL";
-    case MODE_ASSISTED:
-      return "ASSISTED";
-    case MODE_AUTONOMOUS:
-      return "AUTONOMOUS";
-    default:
-      return "UNKNOWN";
-  }
-}
-
-void sendPacket(unsigned long timestamp, int angle, int distance, const String &cmd) {
-  Serial.print("<");
-  Serial.print(timestamp);
-  Serial.print(",");
-  Serial.print(modeToText(currentMode));
-  Serial.print(",");
-  Serial.print(angle);
-  Serial.print(",");
-  Serial.print(distance);
-  Serial.print(",");
-  Serial.print(cmd);
-  Serial.println(">");
-  lastPacketMs = timestamp;
-}
-
-void processSerialCommands() {
-  while (Serial.available() > 0) {
-    char incoming = toupper(Serial.read());
-    if (incoming == 'M') {
-      currentMode = MODE_MANUAL;
-    } else if (incoming == 'A') {
-      currentMode = MODE_ASSISTED;
-    } else if (incoming == 'U') {
-      currentMode = MODE_AUTONOMOUS;
-    }
-  }
-}
-
-BrakeState evaluateBrakeState(int distance) {
-  if (distance < 0) {
-    return brakeState;  // invalid reading, keep last state
-  }
-
-  switch (brakeState) {
-    case BRAKE_STOP:
-      if (distance > RESUME_FROM_STOP_CM) {
-        brakeState = BRAKE_SLOW;
-      }
-      break;
-    case BRAKE_SLOW:
-      if (distance < STOP_DISTANCE_CM) {
-        brakeState = BRAKE_STOP;
-      } else if (distance > CLEAR_FOR_NORMAL_CM) {
-        brakeState = BRAKE_CLEAR;
-      }
-      break;
-    case BRAKE_CLEAR:
-    default:
-      if (distance < STOP_DISTANCE_CM) {
-        brakeState = BRAKE_STOP;
-      } else if (distance < WARN_DISTANCE_CM) {
-        brakeState = BRAKE_SLOW;
-      }
-      break;
-  }
-  return brakeState;
-}
-
-String applyAssistedBraking(int distance) {
-  BrakeState state = evaluateBrakeState(distance);
-  switch (state) {
-    case BRAKE_STOP:
-      motor_stop();
-      return "STOP";
-    case BRAKE_SLOW:
-      motor_slow();
-      return "SLOW";
-    case BRAKE_CLEAR:
-    default:
-      motor_forward();
-      return "GO";
-  }
-}
-
-String autonomousControl(int distance, int angle) {
-  unsigned long now = millis();
-  // Treat the forward-facing distance as the primary reference for decisions.
-  int forwardCm = frontDistance >= 0 ? frontDistance : distance;
-  bool hasSoundCue = soundDirection != 0;
-  bool soundLeft = soundDirection < 0;
-  bool predictedLeft = turnPredictor.predictLeft();
-  bool soundPredLeft = hasSoundCue ? soundPredictor.predictLeft(soundLeft) : predictedLeft;
-
-  // Gentle sound-guided homing in cruise, even without obstacles, to steer
-  // toward elevator/door chimes while continuing to scan. The nudge is
-  // time-bounded so ambient noise cannot cause endless spinning.
-  if (autoPhase == AUTO_CRUISE && hasSoundCue && forwardCm > WARN_DISTANCE_CM) {
-    avoidanceTurnLeft = soundPredLeft;
-    preferLeft = avoidanceTurnLeft;
-    if (!soundNudgeActive && (now - lastSoundGuideMs) > 400) {
-      soundNudgeActive = true;
-      soundNudgeEndMs = now + 180;
-      lastSoundGuideMs = now;
-    }
-  }
-  if (soundNudgeActive) {
-    if (now < soundNudgeEndMs) {
-      if (avoidanceTurnLeft) {
-        motor_turn_left();
-        return "SOUND_L";
-      }
-      motor_turn_right();
-      return "SOUND_R";
-    }
-    soundNudgeActive = false;
-  }
-
-  if (autoPhase == AUTO_CRUISE && forwardCm >= 0 && forwardCm < WARN_DISTANCE_CM) {
-    autoPhase = AUTO_AVOID_TURN;
-    avoidanceStartMs = now;
-    avoidingObstacle = true;
-    // Use the best open angle from the current sweep to select a turn direction.
-    if (bestOpenAngle < 85) {
-      avoidanceTurnLeft = true;
-    } else if (bestOpenAngle > 95) {
-      avoidanceTurnLeft = false;
-    } else if (bestOpenDistance > CLEAR_FOR_NORMAL_CM) {
-      avoidanceTurnLeft = bestOpenAngle <= 90;
-    } else if (hasSoundCue) {
-      avoidanceTurnLeft = soundPredLeft;
-    } else {
-      avoidanceTurnLeft = preferLeft ? true : predictedLeft;
-    }
-  }
-
-  if (autoPhase == AUTO_AVOID_TURN) {
-    String turnCmd = avoidanceTurnLeft ? "TURN_L" : "TURN_R";
-    if (avoidanceTurnLeft) {
-      motor_turn_left();
-    } else {
-      motor_turn_right();
-    }
-
-    // Once we have turned for a moment and the forward view is clear, move to
-    // a slow-check phase to mimic cautious self-driving behavior.
-    if ((now - avoidanceStartMs) > 350 && forwardCm > CLEAR_FOR_NORMAL_CM) {
-      autoPhase = AUTO_CLEAR_CHECK;
-      avoidanceStartMs = now;
-    }
-    return turnCmd;
-  }
-
-  if (autoPhase == AUTO_CLEAR_CHECK) {
-    motor_slow();
-    if (forwardCm > CLEAR_FOR_NORMAL_CM) {
-      autoPhase = AUTO_CRUISE;
-      avoidingObstacle = false;
-      motor_forward();
-      turnPredictor.recordOutcome(avoidanceTurnLeft);
-      soundPredictor.recordOutcome(soundLeft, avoidanceTurnLeft, true);
-      return "GO";
-    }
-
-    // Still blocked—continue turning toward the chosen side.
-    if (now - avoidanceStartMs > 600) {
-      // Treat this as a branch mispredict and flip the turn direction after a
-      // short "pipeline flush" delay.
-      turnPredictor.recordOutcome(!avoidanceTurnLeft);
-      soundPredictor.recordOutcome(soundLeft, avoidanceTurnLeft, false);
-      avoidanceTurnLeft = !avoidanceTurnLeft;
-      avoidanceStartMs = now;
-    }
-
-    if (avoidanceTurnLeft) {
-      motor_turn_left();
-      return "TURN_L";
-    }
-    motor_turn_right();
-    return "TURN_R";
-  }
-
-  motor_forward();
-  avoidingObstacle = false;
-  return "GO";
-}
-
-void updateServoSweep(unsigned long now) {
-  if (now - lastSweepMs < SWEEP_INTERVAL_MS) {
-    return;
-  }
-  lastSweepMs = now;
-
-  stepSize = constrain(stepSize, 5, 10);
-  int nextAngle = lastAngle + sweepDirection * stepSize;
-  if (nextAngle > SERVO_MAX_ANGLE) {
-    nextAngle = SERVO_MAX_ANGLE;
-    sweepDirection = -1;
-  } else if (nextAngle < SERVO_MIN_ANGLE) {
-    nextAngle = SERVO_MIN_ANGLE;
-    sweepDirection = 1;
-  }
-
-  servo_set_angle(nextAngle);
-  lastAngle = nextAngle;
-  lastDistance = ultrasonic_read_cm();
-  if (abs(lastAngle - 90) <= 8) {
-    frontDistance = lastDistance;
-  }
-  updateClearPreference(lastAngle, lastDistance);
-  updateBestOpenPath(now, lastAngle, lastDistance);
-}
-
-void handleControlAndTelemetry() {
-  unsigned long now = millis();
-  String cmd = "MANUAL";
-
-  if (currentMode == MODE_ASSISTED) {
-    cmd = applyAssistedBraking(lastDistance);
-  } else if (currentMode == MODE_AUTONOMOUS) {
-    cmd = autonomousControl(lastDistance, lastAngle);
-  } else {
-    // Manual mode keeps prior motor commands from external controller.
-    cmd = "MANUAL";
-  }
-
-  sendPacket(now, lastAngle, lastDistance, cmd);
-}
+// Function prototypes
+void setupMotors();
+void setMotorSpeeds(int left, int right);
+float readDistanceCm();
+void updateServoSweep();
+void refreshDistanceReadings();
+int computeLineError(bool &lineDetected);
+void handleAvoidance();
+void handleLineFollow();
+void handleSearch();
+void stopMotors();
 
 void setup() {
-  Serial.begin(115200);
-  lastAngle = servo_get_angle();
-  servo_set_angle(lastAngle);
-  lastDistance = ultrasonic_read_cm();
-  updateClearPreference(lastAngle, lastDistance);
-  motor_stop();
+  setupMotors();
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  for (uint8_t i = 0; i < 5; i++) {
+    pinMode(LINE_PINS[i], INPUT);
+  }
+
+  scanServo.attach(SERVO_PIN);
+  scanServo.write(SERVO_CENTER);
+  servoTimestamp = millis();
+  avoidanceTimestamp = millis();
+  searchTimestamp = millis();
 }
 
 void loop() {
-  processSerialCommands();
+  updateServoSweep();
+  refreshDistanceReadings();
 
-  unsigned long now = millis();
-  detectSoundDirection(now);
-  updateServoSweep(now);
-  handleControlAndTelemetry();
+  lastLineDetected = false;
+  lastLineError = computeLineError(lastLineDetected);
+
+  // Hierarchical state selection (priority: Emergency > Avoidance > Line follow > Search)
+  MainState desiredState = STATE_SEARCH;
+  if (distanceLeft < STOP_DISTANCE_CM || distanceCenter < STOP_DISTANCE_CM || distanceRight < STOP_DISTANCE_CM) {
+    desiredState = STATE_EMERGENCY_STOP;
+  } else if (distanceCenter < AVOIDANCE_DISTANCE_CM) {
+    desiredState = STATE_AVOIDANCE;
+  } else if (lastLineDetected) {
+    desiredState = STATE_LINE_FOLLOW;
+  }
+
+  // Handle state entry resets
+  if (desiredState != currentState) {
+    currentState = desiredState;
+    if (currentState == STATE_AVOIDANCE) {
+      avoidanceSubstate = AVOID_WAIT;
+      avoidanceTimestamp = millis();
+      stopMotors();
+    } else if (currentState == STATE_SEARCH) {
+      searchSubstate = SEARCH_FORWARD;
+      searchTimestamp = millis();
+    }
+  }
+
+  switch (currentState) {
+    case STATE_EMERGENCY_STOP:
+      stopMotors();
+      break;
+
+    case STATE_AVOIDANCE:
+      handleAvoidance();
+      break;
+
+    case STATE_LINE_FOLLOW:
+      handleLineFollow();
+      break;
+
+    case STATE_SEARCH:
+      handleSearch();
+      break;
+  }
 }
+
+void setupMotors() {
+  pinMode(ENA_PIN, OUTPUT);
+  pinMode(ENB_PIN, OUTPUT);
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  pinMode(IN4_PIN, OUTPUT);
+  stopMotors();
+}
+
+void stopMotors() {
+  analogWrite(ENA_PIN, 0);
+  analogWrite(ENB_PIN, 0);
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, LOW);
+  digitalWrite(IN3_PIN, LOW);
+  digitalWrite(IN4_PIN, LOW);
+}
+
+// Set signed motor speeds: positive = forward, negative = reverse
+void setMotorSpeeds(int left, int right) {
+  int leftPwm = constrain(abs(left), 0, 255);
+  int rightPwm = constrain(abs(right), 0, 255);
+
+  // Ensure a minimum effective PWM when a non-zero command is issued
+  if (leftPwm > 0 && leftPwm < MIN_EFFECTIVE_PWM) {
+    leftPwm = MIN_EFFECTIVE_PWM;
+  }
+  if (rightPwm > 0 && rightPwm < MIN_EFFECTIVE_PWM) {
+    rightPwm = MIN_EFFECTIVE_PWM;
+  }
+
+  digitalWrite(IN1_PIN, (left >= 0) ? HIGH : LOW);
+  digitalWrite(IN2_PIN, (left >= 0) ? LOW : HIGH);
+  digitalWrite(IN3_PIN, (right >= 0) ? HIGH : LOW);
+  digitalWrite(IN4_PIN, (right >= 0) ? LOW : HIGH);
+
+  analogWrite(ENA_PIN, leftPwm);
+  analogWrite(ENB_PIN, rightPwm);
+}
+
+// Non-blocking servo sweep updates and distance sampling at key points
+void updateServoSweep() {
+  unsigned long now = millis();
+  if (now - servoTimestamp < SERVO_UPDATE_MS) {
+    return;
+  }
+  servoTimestamp = now;
+
+  // Step servo
+  servoAngle += 5 * servoDirection;
+  if (servoAngle >= SERVO_LEFT) {
+    servoAngle = SERVO_LEFT;
+    servoDirection = -1;
+  } else if (servoAngle <= SERVO_RIGHT) {
+    servoAngle = SERVO_RIGHT;
+    servoDirection = 1;
+  }
+  scanServo.write(servoAngle);
+}
+
+// Take readings when the servo passes through target angles
+void refreshDistanceReadings() {
+  // Capture readings near the key angles
+  if (abs(servoAngle - SERVO_LEFT) <= 5) {
+    distanceLeft = readDistanceCm();
+  } else if (abs(servoAngle - SERVO_CENTER) <= 5) {
+    distanceCenter = readDistanceCm();
+  } else if (abs(servoAngle - SERVO_RIGHT) <= 5) {
+    distanceRight = readDistanceCm();
+  }
+}
+
+float readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000UL); // 25ms timeout (~4m)
+  if (duration == 0) {
+    return 400; // out of range
+  }
+  return duration * 0.0343 / 2.0;
+}
+
+int computeLineError(bool &lineDetected) {
+  int weightedSum = 0;
+  int activeCount = 0;
+  for (uint8_t i = 0; i < 5; i++) {
+    int reading = digitalRead(LINE_PINS[i]);
+    // Many line sensors output LOW when over the dark line
+    if (reading == LOW) {
+      weightedSum += LINE_WEIGHTS[i];
+      activeCount++;
+    }
+  }
+  lineDetected = (activeCount > 0);
+  if (!lineDetected) {
+    return 0;
+  }
+  return weightedSum / activeCount;
+}
+
+void handleAvoidance() {
+  unsigned long now = millis();
+  switch (avoidanceSubstate) {
+    case AVOID_WAIT:
+      stopMotors();
+      if (now - avoidanceTimestamp >= STOP_BEFORE_TURN_MS) {
+        avoidanceSubstate = AVOID_TURN;
+        avoidanceTimestamp = now;
+        // Decide turn direction based on clearer side
+        if (distanceLeft > distanceRight) {
+          setMotorSpeeds(-BASE_SPEED, BASE_SPEED); // pivot left
+        } else {
+          setMotorSpeeds(BASE_SPEED, -BASE_SPEED); // pivot right
+        }
+      }
+      break;
+
+    case AVOID_TURN:
+      if (now - avoidanceTimestamp >= AVOID_TURN_MS) {
+        currentState = STATE_LINE_FOLLOW;
+      }
+      break;
+  }
+}
+
+void handleLineFollow() {
+  if (!lastLineDetected) {
+    // Fall back to search if line lost
+    currentState = STATE_SEARCH;
+    searchSubstate = SEARCH_FORWARD;
+    searchTimestamp = millis();
+    return;
+  }
+
+  int correction = (int)(KP * lastLineError);
+  int leftSpeed = BASE_SPEED + correction;
+  int rightSpeed = BASE_SPEED - correction;
+
+  leftSpeed = constrain(leftSpeed, -255, 255);
+  rightSpeed = constrain(rightSpeed, -255, 255);
+
+  setMotorSpeeds(leftSpeed, rightSpeed);
+}
+
+void handleSearch() {
+  unsigned long now = millis();
+  switch (searchSubstate) {
+    case SEARCH_FORWARD:
+      setMotorSpeeds(BASE_SPEED, BASE_SPEED);
+      if (now - searchTimestamp >= SEARCH_INTERVAL_MS) {
+        searchSubstate = SEARCH_TURNING;
+        searchTimestamp = now;
+        setMotorSpeeds(BASE_SPEED, -BASE_SPEED); // pivot right
+      }
+      break;
+
+    case SEARCH_TURNING:
+      if (now - searchTimestamp >= SEARCH_TURN_MS) {
+        searchSubstate = SEARCH_FORWARD;
+        searchTimestamp = now;
+      }
+      break;
+  }
+}
+
