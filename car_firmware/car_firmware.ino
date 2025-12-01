@@ -79,6 +79,9 @@ SearchSubstate searchSubstate = SEARCH_FORWARD;
 unsigned long avoidanceTimestamp = 0;
 unsigned long searchTimestamp = 0;
 unsigned long servoTimestamp = 0;
+unsigned long distanceLeftTimestamp = 0;
+unsigned long distanceCenterTimestamp = 0;
+unsigned long distanceRightTimestamp = 0;
 
 // Servo sweep variables
 Servo scanServo;
@@ -89,8 +92,12 @@ int servoDirection = 1; // 1 = moving toward left, -1 = moving toward right
 float distanceLeft = 100;
 float distanceCenter = 100;
 float distanceRight = 100;
+float safeDistanceLeft = 100;
+float safeDistanceCenter = 100;
+float safeDistanceRight = 100;
 bool lastLineDetected = false;
 int lastLineError = 0;
+const unsigned long DISTANCE_STALE_MS = 500;  // consider readings stale after this age
 
 // Function prototypes
 void setupMotors();
@@ -98,7 +105,8 @@ void setMotorSpeeds(int left, int right);
 float readDistanceCm();
 void updateServoSweep();
 void refreshDistanceReadings();
-void maybeStoreDistance(float &target, float reading);
+void maybeStoreDistance(float &target, unsigned long &timestampMs, float reading);
+float usableDistance(float reading, unsigned long lastUpdateMs, unsigned long now);
 int computeLineError(bool &lineDetected);
 void handleAvoidance();
 void handleLineFollow();
@@ -120,20 +128,29 @@ void setup() {
   servoTimestamp = millis();
   avoidanceTimestamp = millis();
   searchTimestamp = millis();
+  unsigned long now = millis();
+  distanceLeftTimestamp = now;
+  distanceCenterTimestamp = now;
+  distanceRightTimestamp = now;
 }
 
 void loop() {
   updateServoSweep();
   refreshDistanceReadings();
 
+  unsigned long now = millis();
+  safeDistanceLeft = usableDistance(distanceLeft, distanceLeftTimestamp, now);
+  safeDistanceCenter = usableDistance(distanceCenter, distanceCenterTimestamp, now);
+  safeDistanceRight = usableDistance(distanceRight, distanceRightTimestamp, now);
+
   lastLineDetected = false;
   lastLineError = computeLineError(lastLineDetected);
 
   // Hierarchical state selection (priority: Emergency > Avoidance > Line follow > Search)
   MainState desiredState = STATE_SEARCH;
-  if (distanceLeft < STOP_DISTANCE_CM || distanceCenter < STOP_DISTANCE_CM || distanceRight < STOP_DISTANCE_CM) {
+  if (safeDistanceLeft < STOP_DISTANCE_CM || safeDistanceCenter < STOP_DISTANCE_CM || safeDistanceRight < STOP_DISTANCE_CM) {
     desiredState = STATE_EMERGENCY_STOP;
-  } else if (distanceCenter < AVOIDANCE_DISTANCE_CM) {
+  } else if (safeDistanceCenter < AVOIDANCE_DISTANCE_CM) {
     desiredState = STATE_AVOIDANCE;
   } else if (lastLineDetected) {
     desiredState = STATE_LINE_FOLLOW;
@@ -236,11 +253,11 @@ void updateServoSweep() {
 void refreshDistanceReadings() {
   // Capture readings near the key angles
   if (abs(servoAngle - SERVO_LEFT) <= 5) {
-    maybeStoreDistance(distanceLeft, readDistanceCm());
+    maybeStoreDistance(distanceLeft, distanceLeftTimestamp, readDistanceCm());
   } else if (abs(servoAngle - SERVO_CENTER) <= 5) {
-    maybeStoreDistance(distanceCenter, readDistanceCm());
+    maybeStoreDistance(distanceCenter, distanceCenterTimestamp, readDistanceCm());
   } else if (abs(servoAngle - SERVO_RIGHT) <= 5) {
-    maybeStoreDistance(distanceRight, readDistanceCm());
+    maybeStoreDistance(distanceRight, distanceRightTimestamp, readDistanceCm());
   }
 }
 
@@ -264,10 +281,19 @@ float readDistanceCm() {
 }
 
 // Only replace the stored distance when the reading is sane; keeps motors moving on battery noise
-void maybeStoreDistance(float &target, float reading) {
+void maybeStoreDistance(float &target, unsigned long &timestampMs, float reading) {
   if (reading > 0) {
     target = reading;
+    timestampMs = millis();
   }
+}
+
+// If a reading is stale, treat it as clear space to avoid getting stuck on old obstacle data
+float usableDistance(float reading, unsigned long lastUpdateMs, unsigned long now) {
+  if (now - lastUpdateMs > DISTANCE_STALE_MS) {
+    return 400; // effectively clear
+  }
+  return reading;
 }
 
 int computeLineError(bool &lineDetected) {
@@ -297,7 +323,7 @@ void handleAvoidance() {
         avoidanceSubstate = AVOID_TURN;
         avoidanceTimestamp = now;
         // Decide turn direction based on clearer side
-        if (distanceLeft > distanceRight) {
+        if (safeDistanceLeft > safeDistanceRight) {
           setMotorSpeeds(-BASE_SPEED, BASE_SPEED); // pivot left
         } else {
           setMotorSpeeds(BASE_SPEED, -BASE_SPEED); // pivot right
