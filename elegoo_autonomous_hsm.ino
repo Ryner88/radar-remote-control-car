@@ -1,5 +1,6 @@
 #include <Servo.h>
 #include <Motor.h>
+#include <ultrasonic.h>
 
 // Select your motor driver wiring: set to 1 for Elegoo V4 TB6612 shield, 0 for L298N shield
 #define USE_TB6612_DRIVER 1
@@ -24,8 +25,6 @@ const int IN3_PIN = 9;   // Right dir 1
 const int IN4_PIN = 11;  // Right dir 2
 #endif
 const int SERVO_PIN = 10;
-const int TRIG_PIN = 12;
-const int ECHO_PIN = 13;
 
 // Line sensor wiring (3-channel board: GND, 5V, A2, A1, A0)
 const int NUM_LINE_SENSORS = 3;
@@ -47,9 +46,6 @@ const unsigned long SEARCH_TURN_MS = 500;
 // Avoidance behavior
 const unsigned long AVOID_STOP_MS = 200;
 const unsigned long AVOID_PIVOT_MS = 400;
-
-// Ultrasonic
-const unsigned long DISTANCE_TIMEOUT = 20000UL; // microseconds
 
 // Servo sweep
 const int SERVO_CENTER = 90;
@@ -110,8 +106,7 @@ void setup() {
   pinMode(IN3_PIN, OUTPUT);
   pinMode(IN4_PIN, OUTPUT);
 
-  pinMode(TRIG_PIN, OUTPUT);
-  pinMode(ECHO_PIN, INPUT);
+  ultrasonic_configure_pins_once();
 
   for (int i = 0; i < NUM_LINE_SENSORS; i++) {
     pinMode(LINE_PINS[i], INPUT);
@@ -194,18 +189,7 @@ void setMotorSpeeds(int left, int right) {
 }
 
 long readDistanceCm() {
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(2);
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, DISTANCE_TIMEOUT);
-  if (duration == 0) {
-    return -1;
-  }
-  long distance = duration / 58;
-  return distance;
+  return ultrasonic_read_cm();
 }
 
 void updateServoSweep() {
