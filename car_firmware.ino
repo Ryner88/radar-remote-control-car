@@ -9,6 +9,9 @@
 extern void servo_set_angle(int angle);
 extern int servo_get_angle();
 
+// NOTE: This file is mirrored at car_firmware/car_firmware.ino; keep edits in
+// sync to avoid diverging Arduino builds.
+//
 // Packet format: <t,mode,angle,distance,cmd>
 // This sketch coordinates radar scanning with assisted braking and a simple
 // autonomous avoidance mode. It assumes the motor/servo/ultrasonic helpers
