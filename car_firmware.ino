@@ -21,8 +21,7 @@ const uint8_t LINE_PINS[5] = {A0, A1, A2, A3, A4}; // Left to right
 const int LINE_WEIGHTS[5] = {-2, -1, 0, 1, 2};
 
 // Behavior tuning constants
-const int BASE_SPEED = 170;          // Base PWM for forward motion (higher to overcome stall)
-const int MIN_EFFECTIVE_PWM = 90;    // Floor to ensure motors overcome static friction
+const int BASE_SPEED = 140;          // Base PWM for forward motion
 const float KP = 35.0;               // Proportional gain for line following
 const unsigned int STOP_DISTANCE_CM = 10;
 const unsigned int AVOIDANCE_DISTANCE_CM = 20;
@@ -175,14 +174,6 @@ void stopMotors() {
 void setMotorSpeeds(int left, int right) {
   int leftPwm = constrain(abs(left), 0, 255);
   int rightPwm = constrain(abs(right), 0, 255);
-
-  // Ensure a minimum effective PWM when a non-zero command is issued
-  if (leftPwm > 0 && leftPwm < MIN_EFFECTIVE_PWM) {
-    leftPwm = MIN_EFFECTIVE_PWM;
-  }
-  if (rightPwm > 0 && rightPwm < MIN_EFFECTIVE_PWM) {
-    rightPwm = MIN_EFFECTIVE_PWM;
-  }
 
   digitalWrite(IN1_PIN, (left >= 0) ? HIGH : LOW);
   digitalWrite(IN2_PIN, (left >= 0) ? LOW : HIGH);
