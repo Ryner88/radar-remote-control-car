@@ -2,17 +2,17 @@
 #include <Motor.h>
 
 // Select your motor driver wiring: set to 1 for Elegoo V4 TB6612 shield, 0 for L298N shield
-#define USE_TB6612_DRIVER 0
+#define USE_TB6612_DRIVER 1
 
 #if USE_TB6612_DRIVER
 // Pin configuration (Elegoo V4 TB6612 driver)
-const int STBY_PIN = 3;  // Standby; must be driven HIGH to enable the bridge
-const int ENA_PIN = 5;   // Left PWM
-const int ENB_PIN = 6;   // Right PWM
-const int IN1_PIN = 4;   // Left dir 1 (AIN1)
-const int IN2_PIN = 7;   // Left dir 2 (AIN2)
-const int IN3_PIN = 8;   // Right dir 1 (BIN1)
-const int IN4_PIN = 9;   // Right dir 2 (BIN2)
+const int STBY_PIN = PIN_Motor_STBY;  // Standby; must be driven HIGH to enable the bridge
+const int ENA_PIN = PIN_Motor_PWMA;   // Left PWM
+const int ENB_PIN = PIN_Motor_PWMB;   // Right PWM
+const int IN1_PIN = PIN_Motor_AIN1;   // Left dir 1 (AIN1)
+const int IN2_PIN = PIN_Motor_AIN2;   // Left dir 2 (AIN2)
+const int IN3_PIN = PIN_Motor_BIN1;   // Right dir 1 (BIN1)
+const int IN4_PIN = PIN_Motor_BIN2;   // Right dir 2 (BIN2)
 #else
 // Pin configuration (L298N motor driver shield)
 const int STBY_PIN = -1; // Not used on L298N
