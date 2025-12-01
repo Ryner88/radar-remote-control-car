@@ -27,7 +27,9 @@ const int SERVO_PIN = 10;
 const int TRIG_PIN = 12;
 const int ECHO_PIN = 13;
 
-const int LINE_PINS[5] = {A0, A1, A2, A3, A4};
+// Line sensor wiring (3-channel board: GND, 5V, A2, A1, A0)
+const int NUM_LINE_SENSORS = 3;
+const int LINE_PINS[NUM_LINE_SENSORS] = {A2, A1, A0};
 
 // Motor tuning
 const int MIN_EFFECTIVE_PWM = 100;
@@ -111,7 +113,7 @@ void setup() {
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
 
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < NUM_LINE_SENSORS; i++) {
     pinMode(LINE_PINS[i], INPUT);
   }
 
@@ -232,13 +234,13 @@ bool computeLineError(int &error, bool &lineDetected) {
   long total = 0;
   lineDetected = false;
 
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < NUM_LINE_SENSORS; i++) {
     int value = analogRead(LINE_PINS[i]);
     bool onLine = value < LINE_THRESHOLD; // assuming dark line gives lower reading
     if (onLine) {
       lineDetected = true;
     }
-    int weight = (i - 2) * 100; // -200, -100, 0, 100, 200
+    int weight = (i - (NUM_LINE_SENSORS - 1) / 2.0) * 100; // centered weights
     int intensity = 1023 - value; // invert so darker line increases weight
     weightedSum += (long)intensity * weight;
     total += intensity;
