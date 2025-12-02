@@ -588,6 +588,16 @@ void handleAutoObstacle() {
   } else {
     setMotorSpeeds(0, 0);
   }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_WINDOW_MS) {
+    gestureCount = 0;
+  }
+}
+
+long scanDirectionDistance(int angle) {
+  scanner.write(angle);
+  delay(SERVO_SETTLE_MS);
+  return readDistanceCm();
 }
 
 void handleLineTrack() {
