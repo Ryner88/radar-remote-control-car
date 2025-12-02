@@ -68,6 +68,20 @@ const int STOP_DISTANCE_CM = 10;
 const int CAUTION_DISTANCE_CM = 20;
 const int ALERT_DISTANCE_CM = 50;
 
+// State machine
+enum RobotMode {
+  MODE_IDLE = 0,
+  MODE_AUTO_OBSTACLE,
+  MODE_LINE_TRACK,
+  MODE_PATROL,
+  MODE_SCAN_DISPLAY,
+  MODE_FOLLOW_ME,
+  MODE_CALIBRATION,
+  MODE_BLUETOOTH,
+  MODE_ESCAPE,
+  MODE_ALARM
+};
+
 // EEPROM layout
 const uint8_t CALIBRATION_VERSION = 1;
 
@@ -83,20 +97,6 @@ const int EEPROM_ADDR = 0;
 CalibrationData calibration = {0, 0, 500, MODE_AUTO_OBSTACLE, CALIBRATION_VERSION};
 
 Servo scanner;
-
-// State machine
-enum RobotMode {
-  MODE_IDLE = 0,
-  MODE_AUTO_OBSTACLE,
-  MODE_LINE_TRACK,
-  MODE_PATROL,
-  MODE_SCAN_DISPLAY,
-  MODE_FOLLOW_ME,
-  MODE_CALIBRATION,
-  MODE_BLUETOOTH,
-  MODE_ESCAPE,
-  MODE_ALARM
-};
 
 RobotMode currentMode = MODE_IDLE;
 
