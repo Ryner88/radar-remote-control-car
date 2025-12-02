@@ -133,6 +133,14 @@ unsigned long escapeLastDecision = 0;
 // Auto-start fallback
 bool autoStartPending = true;
 
+// Remote-free gesture mode cycling (wave your hand twice within 4s to change modes)
+const int GESTURE_NEAR_CM = 15;
+const unsigned long GESTURE_WINDOW_MS = 4000;
+const unsigned long GESTURE_COOLDOWN_MS = 600;
+unsigned long lastGestureEvent = 0;
+int gestureCount = 0;
+bool gestureNear = false;
+
 // Scan display
 int scanAngle = SERVO_LEFT;
 bool scanIncreasing = false;
@@ -161,6 +169,7 @@ void handleAlarm();
 long scanDirectionDistance(int angle);
 void saveCalibration();
 void loadCalibration();
+void handleGestureModeCycle();
 
 void setup() {
   if (STBY_PIN >= 0) {
@@ -196,7 +205,10 @@ void setup() {
   Serial.println(F(" Example: type m2 then Enter if your remote is unavailable."));
   Serial.println(F(" If USB is unplugged, the last stored mode auto-starts after 5s."));
 #if BYPASS_IR_REMOTE
-  Serial.println(F(" Remote bypass ON: stored mode will start instantly; set BYPASS_IR_REMOTE=0 to re-enable IR."));
+  Serial.println(F(" Remote bypass ON: stored mode will start instantly; wave twice within 4s (15cm) to cycle modes."));
+#else
+  Serial.println(F(" Remote bypass OFF: if the handset is dead, wave twice within 4s in front of the ultrasonic"));
+  Serial.println(F(" sensor (15cm) to advance to the next mode without IR or USB."));
 #endif
 
   loadCalibration();
@@ -227,6 +239,10 @@ void loop() {
   handleSerialModeSelection();
   if (irEnabled) {
     handleIR();
+  }
+
+  if (!irEnabled && currentMode != MODE_BLUETOOTH) {
+    handleGestureModeCycle();
   }
 
   if (autoStartPending && currentMode == MODE_IDLE && millis() - lastModeChange > 5000) {
@@ -441,6 +457,46 @@ void setMode(RobotMode mode) {
 #endif
     calibration.storedMode = mode;
     saveCalibration();
+  }
+}
+
+void handleGestureModeCycle() {
+  unsigned long now = millis();
+  long distance = readDistanceCm();
+  bool near = distance > 0 && distance < GESTURE_NEAR_CM;
+
+  if (near && !gestureNear) {
+    gestureNear = true;
+    gestureCount++;
+    lastGestureEvent = now;
+  } else if (!near) {
+    gestureNear = false;
+  }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_COOLDOWN_MS) {
+    if (gestureCount >= 2) {
+      RobotMode next = currentMode;
+      if (next < MODE_AUTO_OBSTACLE || next > MODE_ALARM) {
+        next = MODE_AUTO_OBSTACLE;
+      } else {
+        next = (RobotMode)(next + 1);
+        if (next > MODE_ALARM) {
+          next = MODE_AUTO_OBSTACLE;
+        }
+      }
+
+      Serial.print(F("Gesture select -> m"));
+      Serial.println((int)next);
+      beep(50);
+      delay(50);
+      beep(50);
+      setMode(next);
+    }
+    gestureCount = 0;
+  }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_WINDOW_MS) {
+    gestureCount = 0;
   }
 }
 
