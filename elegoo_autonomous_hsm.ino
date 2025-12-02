@@ -314,8 +314,8 @@ void loop() {
 
 // Serial fallback: type "m1".."m9" or "m0" then press Enter when the IR remote is unavailable.
 void handleSerialModeSelection() {
-  if (!serialModeControl || currentMode == MODE_BLUETOOTH) {
-    return; // avoid consuming input intended for Bluetooth passthrough
+  if (!serialModeControl) {
+    return;
   }
 
   if (!Serial.available()) {
@@ -323,36 +323,43 @@ void handleSerialModeSelection() {
   }
 
   char incoming = Serial.peek();
+  if (incoming == 'm' || incoming == 'M') {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    cmd.toLowerCase();
+    if (cmd.length() < 2 || cmd.charAt(0) != 'm') {
+      return;
+    }
+
+    char modeChar = cmd.charAt(1);
+    switch (modeChar) {
+      case '1': setMode(MODE_AUTO_OBSTACLE); break;
+      case '2': setMode(MODE_LINE_TRACK); break;
+      case '3': setMode(MODE_PATROL); break;
+      case '4': setMode(MODE_SCAN_DISPLAY); break;
+      case '5': setMode(MODE_FOLLOW_ME); break;
+      case '6': setMode(MODE_CALIBRATION); break;
+      case '7': setMode(MODE_BLUETOOTH); break;
+      case '8': setMode(MODE_ESCAPE); break;
+      case '9': setMode(MODE_ALARM); break;
+      case '0': setMode(MODE_IDLE); break;
+      default: return;
+    }
+
+    Serial.print(F("Mode set via serial to m"));
+    Serial.println(modeChar);
+    return; // keep Bluetooth drive keys from eating the command
+  }
+
+  if (currentMode == MODE_BLUETOOTH) {
+    return; // let the Bluetooth handler process drive/speed keys
+  }
+
   if (isBluetoothAppCommand(incoming)) {
     Serial.println(F("Bluetooth app command detected; entering m7 passthrough."));
     setMode(MODE_BLUETOOTH);
     return; // let the Bluetooth handler consume the buffered command
   }
-
-  String cmd = Serial.readStringUntil('\n');
-  cmd.trim();
-  cmd.toLowerCase();
-  if (cmd.length() < 2 || cmd.charAt(0) != 'm') {
-    return;
-  }
-
-  char modeChar = cmd.charAt(1);
-  switch (modeChar) {
-    case '1': setMode(MODE_AUTO_OBSTACLE); break;
-    case '2': setMode(MODE_LINE_TRACK); break;
-    case '3': setMode(MODE_PATROL); break;
-    case '4': setMode(MODE_SCAN_DISPLAY); break;
-    case '5': setMode(MODE_FOLLOW_ME); break;
-    case '6': setMode(MODE_CALIBRATION); break;
-    case '7': setMode(MODE_BLUETOOTH); break;
-    case '8': setMode(MODE_ESCAPE); break;
-    case '9': setMode(MODE_ALARM); break;
-    case '0': setMode(MODE_IDLE); break;
-    default: return;
-  }
-
-  Serial.print(F("Mode set via serial to m"));
-  Serial.println(modeChar);
 }
 
 void beep(uint16_t duration) {
@@ -581,6 +588,16 @@ void handleAutoObstacle() {
   } else {
     setMotorSpeeds(0, 0);
   }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_WINDOW_MS) {
+    gestureCount = 0;
+  }
+}
+
+long scanDirectionDistance(int angle) {
+  scanner.write(angle);
+  delay(SERVO_SETTLE_MS);
+  return readDistanceCm();
 }
 
 void handleLineTrack() {
