@@ -492,7 +492,14 @@ void setMode(RobotMode mode) {
 #else
     irEnabled = true;
 #endif
+    // Keep the ElegooKit profile booting directly into Bluetooth even if another
+    // mode is used temporarily, so unplugged auto-start and EEPROM persist the
+    // app-friendly behavior.
+#if ELEGOKIT_APP_PROFILE
+    calibration.storedMode = MODE_BLUETOOTH;
+#else
     calibration.storedMode = mode;
+#endif
     saveCalibration();
   }
 }
