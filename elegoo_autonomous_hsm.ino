@@ -7,6 +7,10 @@
 // Select your motor driver wiring: set to 1 for Elegoo V4 TB6612 shield, 0 for L298N shield
 #define USE_TB6612_DRIVER 1
 
+// Set to 1 when your IR remote is missing/broken so the car will skip IR setup
+// and immediately start the stored mode when powered from batteries.
+#define BYPASS_IR_REMOTE 1
+
 // -------- Pin configuration --------
 #if USE_TB6612_DRIVER
 // Pin configuration (Elegoo V4 TB6612 driver)
@@ -33,9 +37,9 @@ const int IR_RECEIVE_PIN = 2;
 const int BUZZER_PIN = 13;
 const int LED_PIN = LED_BUILTIN;
 
-// Line sensor wiring (5-channel board: GND, 5V, A4, A3, A2, A1, A0)
-const int NUM_LINE_SENSORS = 5;
-const int LINE_PINS[NUM_LINE_SENSORS] = {A4, A3, A2, A1, A0};
+// Line sensor wiring (Elegoo V4 3-channel array: GND, 5V, A2, A1, A0)
+const int NUM_LINE_SENSORS = 3;
+const int LINE_PINS[NUM_LINE_SENSORS] = {A2, A1, A0};
 
 // Motor tuning
 const int MIN_EFFECTIVE_PWM = 100;
@@ -65,14 +69,18 @@ const int CAUTION_DISTANCE_CM = 20;
 const int ALERT_DISTANCE_CM = 50;
 
 // EEPROM layout
+const uint8_t CALIBRATION_VERSION = 1;
+
 struct CalibrationData {
   int16_t leftTrim;
   int16_t rightTrim;
   int16_t storedThreshold;
+  uint8_t storedMode; // persists the preferred unplugged/autostart mode
+  uint8_t version;
 };
 
 const int EEPROM_ADDR = 0;
-CalibrationData calibration = {0, 0, 500};
+CalibrationData calibration = {0, 0, 500, MODE_AUTO_OBSTACLE, CALIBRATION_VERSION};
 
 Servo scanner;
 
@@ -108,6 +116,7 @@ const uint16_t IR_CODE_OK = 0x1C;
 unsigned long lastModeChange = 0;
 bool irEnabled = true;
 bool calibrationRunning = false;
+bool serialModeControl = true;
 
 // PID tracking
 float integralError = 0.0;
@@ -120,6 +129,17 @@ bool patrolTurning = false;
 
 // Escape state
 unsigned long escapeLastDecision = 0;
+
+// Auto-start fallback
+bool autoStartPending = true;
+
+// Remote-free gesture mode cycling (wave your hand twice within 4s to change modes)
+const int GESTURE_NEAR_CM = 15;
+const unsigned long GESTURE_WINDOW_MS = 4000;
+const unsigned long GESTURE_COOLDOWN_MS = 600;
+unsigned long lastGestureEvent = 0;
+int gestureCount = 0;
+bool gestureNear = false;
 
 // Scan display
 int scanAngle = SERVO_LEFT;
@@ -134,6 +154,7 @@ void setMotorSpeeds(int left, int right);
 long readDistanceCm();
 bool computeLineError(int &error, bool &lineDetected);
 void handleIR();
+void handleSerialModeSelection();
 void beep(uint16_t duration = 80);
 void setMode(RobotMode mode);
 void handleAutoObstacle();
@@ -148,6 +169,7 @@ void handleAlarm();
 long scanDirectionDistance(int angle);
 void saveCalibration();
 void loadCalibration();
+void handleGestureModeCycle();
 
 void setup() {
   if (STBY_PIN >= 0) {
@@ -176,18 +198,62 @@ void setup() {
 
   Serial.begin(9600);
 
+  Serial.println(F("== Elegoo V4 Advanced Modes =="));
+  Serial.println(F("Use IR buttons 1-9 or send serial commands:"));
+  Serial.println(F(" m1=Auto Avoid, m2=Line Track, m3=Patrol, m4=Scan, m5=Follow"));
+  Serial.println(F(" m6=Calibrate, m7=Bluetooth, m8=Escape, m9=Alarm, m0=Idle"));
+  Serial.println(F(" Example: type m2 then Enter if your remote is unavailable."));
+  Serial.println(F(" If USB is unplugged, the last stored mode auto-starts after 5s."));
+#if BYPASS_IR_REMOTE
+  Serial.println(F(" Remote bypass ON: stored mode will start instantly; wave twice within 4s (15cm) to cycle modes."));
+#else
+  Serial.println(F(" Remote bypass OFF: if the handset is dead, wave twice within 4s in front of the ultrasonic"));
+  Serial.println(F(" sensor (15cm) to advance to the next mode without IR or USB."));
+#endif
+
   loadCalibration();
   lineThreshold = calibration.storedThreshold;
 
   // Disable IR LED feedback so the buzzer remains free on D13
+#if BYPASS_IR_REMOTE
+  irEnabled = false; // hardware intentionally skipped
+#else
   IrReceiver.begin(IR_RECEIVE_PIN, DISABLE_LED_FEEDBACK);
+#endif
 
   lastModeChange = millis();
+
+#if BYPASS_IR_REMOTE
+  // Jump straight into the stored mode (or default obstacle avoid) so battery-only
+  // operation works even when the IR handset is broken or missing.
+  RobotMode startupMode = (RobotMode)calibration.storedMode;
+  if (startupMode < MODE_IDLE || startupMode > MODE_ALARM) {
+    startupMode = MODE_AUTO_OBSTACLE;
+  }
+  setMode(startupMode);
+  autoStartPending = false;
+#endif
 }
 
 void loop() {
+  handleSerialModeSelection();
   if (irEnabled) {
     handleIR();
+  }
+
+  if (!irEnabled && currentMode != MODE_BLUETOOTH) {
+    handleGestureModeCycle();
+  }
+
+  if (autoStartPending && currentMode == MODE_IDLE && millis() - lastModeChange > 5000) {
+    RobotMode fallback = (RobotMode)calibration.storedMode;
+    if (fallback < MODE_IDLE || fallback > MODE_ALARM) {
+      fallback = MODE_AUTO_OBSTACLE;
+    }
+    Serial.print(F("Auto-starting unplugged mode: m"));
+    Serial.println((int)fallback);
+    setMode(fallback);
+    autoStartPending = false;
   }
 
   switch (currentMode) {
@@ -223,6 +289,42 @@ void loop() {
       setMotorSpeeds(0, 0);
       break;
   }
+}
+
+// Serial fallback: type "m1".."m9" or "m0" then press Enter when the IR remote is unavailable.
+void handleSerialModeSelection() {
+  if (!serialModeControl || currentMode == MODE_BLUETOOTH) {
+    return; // avoid consuming input intended for Bluetooth passthrough
+  }
+
+  if (!Serial.available()) {
+    return;
+  }
+
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toLowerCase();
+  if (cmd.length() < 2 || cmd.charAt(0) != 'm') {
+    return;
+  }
+
+  char modeChar = cmd.charAt(1);
+  switch (modeChar) {
+    case '1': setMode(MODE_AUTO_OBSTACLE); break;
+    case '2': setMode(MODE_LINE_TRACK); break;
+    case '3': setMode(MODE_PATROL); break;
+    case '4': setMode(MODE_SCAN_DISPLAY); break;
+    case '5': setMode(MODE_FOLLOW_ME); break;
+    case '6': setMode(MODE_CALIBRATION); break;
+    case '7': setMode(MODE_BLUETOOTH); break;
+    case '8': setMode(MODE_ESCAPE); break;
+    case '9': setMode(MODE_ALARM); break;
+    case '0': setMode(MODE_IDLE); break;
+    default: return;
+  }
+
+  Serial.print(F("Mode set via serial to m"));
+  Serial.println(modeChar);
 }
 
 void beep(uint16_t duration) {
@@ -342,11 +444,59 @@ void setMode(RobotMode mode) {
   scanIncreasing = false;
   escapeLastDecision = millis();
   digitalWrite(LED_PIN, LOW);
+  autoStartPending = false;
   if (mode == MODE_BLUETOOTH) {
     irEnabled = false;
     beep();
   } else {
+    // Keep IR polling disabled when the handset is bypassed; otherwise allow normal IR control
+#if BYPASS_IR_REMOTE
+    irEnabled = false;
+#else
     irEnabled = true;
+#endif
+    calibration.storedMode = mode;
+    saveCalibration();
+  }
+}
+
+void handleGestureModeCycle() {
+  unsigned long now = millis();
+  long distance = readDistanceCm();
+  bool near = distance > 0 && distance < GESTURE_NEAR_CM;
+
+  if (near && !gestureNear) {
+    gestureNear = true;
+    gestureCount++;
+    lastGestureEvent = now;
+  } else if (!near) {
+    gestureNear = false;
+  }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_COOLDOWN_MS) {
+    if (gestureCount >= 2) {
+      RobotMode next = currentMode;
+      if (next < MODE_AUTO_OBSTACLE || next > MODE_ALARM) {
+        next = MODE_AUTO_OBSTACLE;
+      } else {
+        next = (RobotMode)(next + 1);
+        if (next > MODE_ALARM) {
+          next = MODE_AUTO_OBSTACLE;
+        }
+      }
+
+      Serial.print(F("Gesture select -> m"));
+      Serial.println((int)next);
+      beep(50);
+      delay(50);
+      beep(50);
+      setMode(next);
+    }
+    gestureCount = 0;
+  }
+
+  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_WINDOW_MS) {
+    gestureCount = 0;
   }
 }
 
@@ -617,14 +767,22 @@ void handleAlarm() {
 }
 
 void saveCalibration() {
+  calibration.version = CALIBRATION_VERSION;
   EEPROM.put(EEPROM_ADDR, calibration);
 }
 
 void loadCalibration() {
   EEPROM.get(EEPROM_ADDR, calibration);
-  if (calibration.storedThreshold < 50 || calibration.storedThreshold > 1000) {
+  if (calibration.version != CALIBRATION_VERSION ||
+      calibration.storedThreshold < 50 || calibration.storedThreshold > 1000) {
     calibration.storedThreshold = 500;
     calibration.leftTrim = 0;
     calibration.rightTrim = 0;
+    calibration.storedMode = MODE_AUTO_OBSTACLE;
+    calibration.version = CALIBRATION_VERSION;
+    saveCalibration();
+  } else if (calibration.storedMode < MODE_IDLE || calibration.storedMode > MODE_ALARM) {
+    calibration.storedMode = MODE_AUTO_OBSTACLE;
+    saveCalibration();
   }
 }
