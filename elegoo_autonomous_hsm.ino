@@ -4,12 +4,24 @@
 #include <IRremote.hpp>
 #include <EEPROM.h>
 
+// ElegooKit app profile: set to 1 to auto-configure pins/behavior for the Elegoo V4 kit
+// with Bluetooth app control as the primary input. Set to 0 to keep manual selection.
+#define ELEGOKIT_APP_PROFILE 1
+
 // Select your motor driver wiring: set to 1 for Elegoo V4 TB6612 shield, 0 for L298N shield
+#if ELEGOKIT_APP_PROFILE
 #define USE_TB6612_DRIVER 1
+#else
+#define USE_TB6612_DRIVER 1
+#endif
 
 // Set to 1 when your IR remote is missing/broken so the car will skip IR setup
 // and immediately start the stored mode when powered from batteries.
+#if ELEGOKIT_APP_PROFILE
 #define BYPASS_IR_REMOTE 1
+#else
+#define BYPASS_IR_REMOTE 1
+#endif
 
 // -------- Pin configuration --------
 #if USE_TB6612_DRIVER
@@ -82,6 +94,8 @@ enum RobotMode {
   MODE_ALARM
 };
 
+const RobotMode DEFAULT_BOOT_MODE = ELEGOKIT_APP_PROFILE ? MODE_BLUETOOTH : MODE_AUTO_OBSTACLE;
+
 // EEPROM layout
 const uint8_t CALIBRATION_VERSION = 1;
 
@@ -94,7 +108,7 @@ struct CalibrationData {
 };
 
 const int EEPROM_ADDR = 0;
-CalibrationData calibration = {0, 0, 500, MODE_AUTO_OBSTACLE, CALIBRATION_VERSION};
+CalibrationData calibration = {0, 0, 500, DEFAULT_BOOT_MODE, CALIBRATION_VERSION};
 
 Servo scanner;
 
@@ -148,6 +162,8 @@ unsigned long lastScanMove = 0;
 
 // Bluetooth control
 int bluetoothSpeed = 160;
+const int BLUETOOTH_MIN_SPEED = 120;
+const int BLUETOOTH_MAX_SPEED = 255;
 
 // Forward declarations
 void setMotorSpeeds(int left, int right);
@@ -170,6 +186,7 @@ long scanDirectionDistance(int angle);
 void saveCalibration();
 void loadCalibration();
 void handleGestureModeCycle();
+bool isBluetoothAppCommand(char c);
 
 void setup() {
   if (STBY_PIN >= 0) {
@@ -204,6 +221,10 @@ void setup() {
   Serial.println(F(" m6=Calibrate, m7=Bluetooth, m8=Escape, m9=Alarm, m0=Idle"));
   Serial.println(F(" Example: type m2 then Enter if your remote is unavailable."));
   Serial.println(F(" If USB is unplugged, the last stored mode auto-starts after 5s."));
+  Serial.println(F(" Elegoo app: select m7 Bluetooth, then use F/B/L/R/G/I/H/J/S and 0-9 to set speed."));
+#if ELEGOKIT_APP_PROFILE
+  Serial.println(F(" ElegooKit profile ON: starts in Bluetooth mode and skips IR setup for the kit app."));
+#endif
 #if BYPASS_IR_REMOTE
   Serial.println(F(" Remote bypass ON: stored mode will start instantly; wave twice within 4s (15cm) to cycle modes."));
 #else
@@ -224,11 +245,11 @@ void setup() {
   lastModeChange = millis();
 
 #if BYPASS_IR_REMOTE
-  // Jump straight into the stored mode (or default obstacle avoid) so battery-only
+  // Jump straight into the stored mode (or the profile default) so battery-only
   // operation works even when the IR handset is broken or missing.
   RobotMode startupMode = (RobotMode)calibration.storedMode;
   if (startupMode < MODE_IDLE || startupMode > MODE_ALARM) {
-    startupMode = MODE_AUTO_OBSTACLE;
+    startupMode = DEFAULT_BOOT_MODE;
   }
   setMode(startupMode);
   autoStartPending = false;
@@ -248,7 +269,7 @@ void loop() {
   if (autoStartPending && currentMode == MODE_IDLE && millis() - lastModeChange > 5000) {
     RobotMode fallback = (RobotMode)calibration.storedMode;
     if (fallback < MODE_IDLE || fallback > MODE_ALARM) {
-      fallback = MODE_AUTO_OBSTACLE;
+      fallback = DEFAULT_BOOT_MODE;
     }
     Serial.print(F("Auto-starting unplugged mode: m"));
     Serial.println((int)fallback);
@@ -301,6 +322,13 @@ void handleSerialModeSelection() {
     return;
   }
 
+  char incoming = Serial.peek();
+  if (isBluetoothAppCommand(incoming)) {
+    Serial.println(F("Bluetooth app command detected; entering m7 passthrough."));
+    setMode(MODE_BLUETOOTH);
+    return; // let the Bluetooth handler consume the buffered command
+  }
+
   String cmd = Serial.readStringUntil('\n');
   cmd.trim();
   cmd.toLowerCase();
@@ -331,6 +359,15 @@ void beep(uint16_t duration) {
   digitalWrite(BUZZER_PIN, HIGH);
   delay(duration);
   digitalWrite(BUZZER_PIN, LOW);
+}
+
+bool isBluetoothAppCommand(char c) {
+  if (c >= 'a' && c <= 'z') {
+    c -= 32;
+  }
+  return (c >= '0' && c <= '9') ||
+         c == 'F' || c == 'B' || c == 'L' || c == 'R' || c == 'S' || c == 'X' ||
+         c == 'G' || c == 'I' || c == 'H' || c == 'J';
 }
 
 void setMotorSpeeds(int left, int right) {
@@ -691,17 +728,24 @@ void handleCalibration() {
 }
 
 void handleBluetooth() {
-  if (Serial.available()) {
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim();
-    if (cmd.length() == 0) return;
+  while (Serial.available()) {
+    char raw = Serial.read();
+    if (raw == '\n' || raw == '\r') continue;
 
-    char action = cmd.charAt(0);
-    int value = cmd.substring(1).toInt();
-    if (value == 0) {
-      value = bluetoothSpeed;
+    char action = raw;
+    if (action >= 'a' && action <= 'z') {
+      action -= 32; // normalize to uppercase
     }
 
+    if (action >= '0' && action <= '9') {
+      int newSpeed = map(action - '0', 0, 9, BLUETOOTH_MIN_SPEED, BLUETOOTH_MAX_SPEED);
+      bluetoothSpeed = newSpeed;
+      Serial.print(F("BT speed set to "));
+      Serial.println(bluetoothSpeed);
+      continue;
+    }
+
+    int value = bluetoothSpeed;
     switch (action) {
       case 'F':
         setMotorSpeeds(value, value);
@@ -714,6 +758,18 @@ void handleBluetooth() {
         break;
       case 'R':
         setMotorSpeeds(value, -value);
+        break;
+      case 'G': // forward-left
+        setMotorSpeeds(value / 2, value);
+        break;
+      case 'I': // forward-right
+        setMotorSpeeds(value, value / 2);
+        break;
+      case 'H': // back-left
+        setMotorSpeeds(-value / 2, -value);
+        break;
+      case 'J': // back-right
+        setMotorSpeeds(-value, -value / 2);
         break;
       case 'S':
         setMotorSpeeds(0, 0);
@@ -778,11 +834,18 @@ void loadCalibration() {
     calibration.storedThreshold = 500;
     calibration.leftTrim = 0;
     calibration.rightTrim = 0;
-    calibration.storedMode = MODE_AUTO_OBSTACLE;
+    calibration.storedMode = DEFAULT_BOOT_MODE;
     calibration.version = CALIBRATION_VERSION;
     saveCalibration();
   } else if (calibration.storedMode < MODE_IDLE || calibration.storedMode > MODE_ALARM) {
-    calibration.storedMode = MODE_AUTO_OBSTACLE;
+    calibration.storedMode = DEFAULT_BOOT_MODE;
     saveCalibration();
   }
+#if ELEGOKIT_APP_PROFILE
+  // Force Bluetooth as the stored mode so the Elegoo kit app is live immediately after power-up.
+  if (calibration.storedMode != MODE_BLUETOOTH) {
+    calibration.storedMode = MODE_BLUETOOTH;
+    saveCalibration();
+  }
+#endif
 }
