@@ -182,7 +182,7 @@ void handleCalibration();
 void handleBluetooth();
 void handleEscape();
 void handleAlarm();
-long scanDirectionDistance(int angle);
+long measureDirectionDistance(int angle);
 void saveCalibration();
 void loadCalibration();
 void handleGestureModeCycle();
@@ -551,7 +551,7 @@ void handleGestureModeCycle() {
   }
 }
 
-long scanDirectionDistance(int angle) {
+long measureDirectionDistance(int angle) {
   scanner.write(angle);
   delay(SERVO_SETTLE_MS);
   return readDistanceCm();
@@ -562,8 +562,8 @@ void handleAutoObstacle() {
   if (front > STOP_DISTANCE_CM && front < CAUTION_DISTANCE_CM) {
     setMotorSpeeds(0, 0);
     // quick scan
-    long left = scanDirectionDistance(SERVO_LEFT);
-    long right = scanDirectionDistance(SERVO_RIGHT);
+  long left = measureDirectionDistance(SERVO_LEFT);
+  long right = measureDirectionDistance(SERVO_RIGHT);
     scanner.write(SERVO_CENTER);
     delay(SERVO_SETTLE_MS);
     long center = readDistanceCm();
@@ -588,16 +588,6 @@ void handleAutoObstacle() {
   } else {
     setMotorSpeeds(0, 0);
   }
-
-  if (gestureCount > 0 && now - lastGestureEvent > GESTURE_WINDOW_MS) {
-    gestureCount = 0;
-  }
-}
-
-long scanDirectionDistance(int angle) {
-  scanner.write(angle);
-  delay(SERVO_SETTLE_MS);
-  return readDistanceCm();
 }
 
 void handleLineTrack() {
@@ -819,8 +809,8 @@ void handleEscape() {
     return;
   }
 
-  long left = scanDirectionDistance(SERVO_LEFT);
-  long right = scanDirectionDistance(SERVO_RIGHT);
+  long left = measureDirectionDistance(SERVO_LEFT);
+  long right = measureDirectionDistance(SERVO_RIGHT);
   scanner.write(SERVO_CENTER);
   delay(SERVO_SETTLE_MS);
 
