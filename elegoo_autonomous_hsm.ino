@@ -213,7 +213,7 @@ void setup() {
   scanner.attach(SERVO_PIN);
   scanner.write(SERVO_CENTER);
 
-  Serial.begin(9600);
+  Serial.begin(115200);
 
   Serial.println(F("== Elegoo V4 Advanced Modes =="));
   Serial.println(F("Use IR buttons 1-9 or send serial commands:"));
