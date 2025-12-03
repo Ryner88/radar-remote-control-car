@@ -356,6 +356,7 @@ void handleSerialModeSelection() {
   }
 
   if (isBluetoothAppCommand(incoming)) {
+    Serial.read(); // consume the triggering byte so it is not re-processed as a speed command
     Serial.println(F("Bluetooth app command detected; entering m7 passthrough."));
     setMode(MODE_BLUETOOTH);
     return; // let the Bluetooth handler consume the buffered command
