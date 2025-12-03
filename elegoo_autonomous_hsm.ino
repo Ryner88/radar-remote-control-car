@@ -499,16 +499,12 @@ void setMode(RobotMode mode) {
 #else
     irEnabled = true;
 #endif
-    // Keep the ElegooKit profile booting directly into Bluetooth even if another
-    // mode is used temporarily, so unplugged auto-start and EEPROM persist the
-    // app-friendly behavior.
-#if ELEGOKIT_APP_PROFILE
-    calibration.storedMode = MODE_BLUETOOTH;
-#else
-    calibration.storedMode = mode;
-#endif
-    saveCalibration();
   }
+
+  // Persist the most recently selected mode (including Bluetooth) so battery boots
+  // can resume where the user left off.
+  calibration.storedMode = mode;
+  saveCalibration();
 }
 
 void handleGestureModeCycle() {
@@ -855,11 +851,4 @@ void loadCalibration() {
     calibration.storedMode = DEFAULT_BOOT_MODE;
     saveCalibration();
   }
-#if ELEGOKIT_APP_PROFILE
-  // Force Bluetooth as the stored mode so the Elegoo kit app is live immediately after power-up.
-  if (calibration.storedMode != MODE_BLUETOOTH) {
-    calibration.storedMode = MODE_BLUETOOTH;
-    saveCalibration();
-  }
-#endif
 }
